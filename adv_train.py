@@ -1,0 +1,247 @@
+
+from __future__ import annotations
+
+import argparse
+import time
+
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+from torchvision.models import resnet18, resnet34, resnet50
+
+NUM_CLASSES = 9
+_BUILDERS = {"resnet18": resnet18, "resnet34": resnet34, "resnet50": resnet50}
+
+
+def build_model(name: str) -> nn.Module:
+    if name not in _BUILDERS:
+        raise ValueError(f"arch must be one of {list(_BUILDERS)}, got {name!r}")
+    model = _BUILDERS[name](weights=None)
+    model.fc = nn.Linear(model.fc.in_features, NUM_CLASSES)
+    return model
+
+def _project(x_adv, x_nat, eps):
+    x_adv = torch.max(torch.min(x_adv, x_nat + eps), x_nat - eps)
+    return torch.clamp(x_adv, 0.0, 1.0)
+
+
+def fgsm(model, x, y, eps, random_start=True):
+    was_training = model.training
+    model.eval()
+    x_nat = x.detach()
+    x_adv = x_nat + torch.empty_like(x_nat).uniform_(-eps, eps) if random_start else x_nat.clone()
+    x_adv = torch.clamp(x_adv, 0.0, 1.0).detach().requires_grad_(True)
+    loss = nn.functional.cross_entropy(model(x_adv), y)
+    grad = torch.autograd.grad(loss, x_adv)[0]
+    x_adv = _project(x_adv.detach() + eps * grad.sign(), x_nat, eps)
+    if was_training:
+        model.train()
+    return x_adv.detach()
+
+
+def pgd(model, x, y, eps, alpha, steps, random_start=True, restarts=1):
+    was_training = model.training
+    model.eval()
+    x_nat = x.detach()
+    best_adv = x_nat.clone()
+    best_loss = torch.full((x_nat.size(0),), -float("inf"), device=x_nat.device)
+    for _ in range(max(1, restarts)):
+        if random_start:
+            x_adv = torch.clamp(x_nat + torch.empty_like(x_nat).uniform_(-eps, eps), 0.0, 1.0).detach()
+        else:
+            x_adv = x_nat.clone().detach()
+        for _ in range(steps):
+            x_adv.requires_grad_(True)
+            loss = nn.functional.cross_entropy(model(x_adv), y)
+            grad = torch.autograd.grad(loss, x_adv)[0]
+            x_adv = _project(x_adv.detach() + alpha * grad.sign(), x_nat, eps)
+        with torch.no_grad():
+            per = nn.functional.cross_entropy(model(x_adv), y, reduction="none")
+            improved = per > best_loss
+            best_loss = torch.where(improved, per, best_loss)
+            best_adv = torch.where(improved.view(-1, 1, 1, 1), x_adv, best_adv)
+    if was_training:
+        model.train()
+    return best_adv.detach()
+
+
+def load_npz(path):
+    data = np.load(path)
+    images = torch.from_numpy(data["images"]).float() / 255.0          
+    labels = torch.from_numpy(data["labels"]).long()                  
+    return images, labels
+
+
+def stratified_split(labels, val_per_class, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    val, train = [], []
+    for c in labels.unique().tolist():
+        idx = (labels == c).nonzero(as_tuple=True)[0]
+        idx = idx[torch.randperm(idx.numel(), generator=g)]
+        val.append(idx[:val_per_class])
+        train.append(idx[val_per_class:])
+    val = torch.cat(val)[torch.randperm(sum(v.numel() for v in val), generator=g)]
+    train = torch.cat(train)
+    train = train[torch.randperm(train.numel(), generator=g)]
+    return train, val
+
+
+def augment_batch(x, pad=4):
+    """Reflect-pad-4 random crop + random horizontal flip on a [B,3,H,W] batch."""
+    b, c, h, w = x.shape
+    flip = torch.rand(b, device=x.device) < 0.5
+    x = torch.where(flip.view(-1, 1, 1, 1), x.flip(-1), x)
+    xp = nn.functional.pad(x, (pad, pad, pad, pad), mode="reflect")
+    out = torch.empty_like(x)
+    offs_h = torch.randint(0, 2 * pad + 1, (b,), device=x.device)
+    offs_w = torch.randint(0, 2 * pad + 1, (b,), device=x.device)
+    for j in range(b):
+        oh, ow = int(offs_h[j]), int(offs_w[j])
+        out[j] = xp[j, :, oh:oh + h, ow:ow + w]
+    return out
+
+
+def eval_clean_robust(model, loader, device, eps, alpha, val_steps):
+    model.eval()
+    n = clean = rob = 0
+    for x, y in loader:
+        x, y = x.to(device), y.to(device)
+        with torch.no_grad():
+            clean += (model(x).argmax(1) == y).sum().item()
+        x_adv = pgd(model, x, y, eps, alpha, val_steps, random_start=True)
+        with torch.no_grad():
+            rob += (model(x_adv).argmax(1) == y).sum().item()
+        n += y.numel()
+    return clean / n, rob / n
+
+
+def full_eval(model, loader, device, eps, alpha):
+    model.eval()
+    n = clean = fg = pg = 0
+    for x, y in loader:
+        x, y = x.to(device), y.to(device)
+        n += y.numel()
+        with torch.no_grad():
+            clean += (model(x).argmax(1) == y).sum().item()
+        xf = fgsm(model, x, y, eps, random_start=True)
+        with torch.no_grad():
+            fg += (model(xf).argmax(1) == y).sum().item()
+        xp = pgd(model, x, y, eps, alpha, steps=20, random_start=True, restarts=2)
+        with torch.no_grad():
+            pg += (model(xp).argmax(1) == y).sum().item()
+    clean, fg, pg = clean / n, fg / n, pg / n
+    print(f"samples            : {n}")
+    print(f"clean accuracy     : {clean:.4f}")
+    print(f"FGSM   (eps=8/255) : {fg:.4f}")
+    print(f"PGD-20 (eps=8/255) : {pg:.4f}")
+    print(f"estimated score    : {0.5 * clean + 0.5 * pg:.4f}  (0.5*clean + 0.5*PGD20)")
+    if clean <= 0.50:
+        print("WARNING: clean accuracy <= 0.50 -> submission would be REJECTED.")
+
+def parse_args():
+    p = argparse.ArgumentParser(description="PGD adversarial training")
+    p.add_argument("--data", default="Train_Data.npz")
+    p.add_argument("--arch", default="resnet18", choices=list(_BUILDERS))
+    p.add_argument("--out", default="model.pt")
+    p.add_argument("--model", default="model.pt", help="checkpoint for --eval-only")
+    p.add_argument("--eval-only", action="store_true")
+    # optimisation
+    p.add_argument("--epochs", type=int, default=30)
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--lr", type=float, default=0.1)
+    p.add_argument("--momentum", type=float, default=0.9)
+    p.add_argument("--weight-decay", type=float, default=5e-4)
+    # threat model / attack
+    p.add_argument("--eps", type=float, default=8 / 255)
+    p.add_argument("--alpha", type=float, default=2 / 255)
+    p.add_argument("--steps", type=int, default=10)
+    p.add_argument("--method", default="pgd", choices=["pgd", "fgsm_fast"])
+    p.add_argument("--fast-alpha", type=float, default=10 / 255)
+    # val / misc
+    p.add_argument("--val-per-class", type=int, default=200)
+    p.add_argument("--val-steps", type=int, default=10)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--workers", type=int, default=4)
+    return p.parse_args()
+
+
+def make_adv(model, x, y, args):
+    if args.method == "pgd":
+        return pgd(model, x, y, args.eps, args.alpha, args.steps, random_start=True)
+    return fgsm(model, x, y, args.fast_alpha, random_start=True)   # FAST-FGSM (Wong et al.)
+
+
+def main():
+    args = parse_args()
+    torch.manual_seed(args.seed)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    images, labels = load_npz(args.data)
+    train_idx, val_idx = stratified_split(labels, args.val_per_class, seed=args.seed)
+    pin = device == "cuda"
+    val_loader = DataLoader(TensorDataset(images[val_idx], labels[val_idx]),
+                            batch_size=256, shuffle=False, num_workers=args.workers, pin_memory=pin)
+
+    model = build_model(args.arch).to(device)
+
+    if args.eval_only:
+        model.load_state_dict(torch.load(args.model, map_location=device))
+        full_eval(model, val_loader, device, args.eps, args.alpha)
+        return
+
+    print(f"device={device}  arch={args.arch}  method={args.method}  "
+          f"eps={args.eps:.4f} alpha={args.alpha:.4f} steps={args.steps}  "
+          f"train={train_idx.numel()} val={val_idx.numel()}")
+
+    train_loader = DataLoader(TensorDataset(images[train_idx], labels[train_idx]),
+                              batch_size=args.batch_size, shuffle=True,
+                              num_workers=args.workers, pin_memory=pin, drop_last=True)
+    opt = torch.optim.SGD(model.parameters(), lr=args.lr,
+                          momentum=args.momentum, weight_decay=args.weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
+    criterion = nn.CrossEntropyLoss()
+
+    best_robust = -1.0
+    for epoch in range(args.epochs):
+        model.train()
+        t0 = time.time()
+        running = correct = seen = 0
+        for x, y in train_loader:
+            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+            x = augment_batch(x)
+            x_adv = make_adv(model, x, y, args)
+            model.train()
+            logits = model(x_adv)
+            loss = criterion(logits, y)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            running += loss.item() * y.numel()
+            correct += (logits.argmax(1) == y).sum().item()
+            seen += y.numel()
+        sched.step()
+
+        clean_acc, robust_acc = eval_clean_robust(
+            model, val_loader, device, args.eps, args.alpha, args.val_steps)
+        print(f"epoch {epoch + 1:3d}/{args.epochs}  loss {running / seen:.3f}  "
+              f"adv-train-acc {correct / seen:.3f}  | val clean {clean_acc:.3f}  "
+              f"val robust {robust_acc:.3f}  lr {sched.get_last_lr()[0]:.4f}  "
+              f"({time.time() - t0:.0f}s)")
+
+        if robust_acc > best_robust and clean_acc > 0.55:
+            best_robust = robust_acc
+            torch.save(model.state_dict(), args.out)   
+            print(f"  -> saved best (robust {robust_acc:.3f}, clean {clean_acc:.3f}) to {args.out}")
+
+    print(f"done. best val robust acc = {best_robust:.3f}. model at {args.out}")
+
+    
+    model.eval()
+    with torch.no_grad():
+        out = model(torch.randn(1, 3, 32, 32, device=device))
+    print("Output shape:", tuple(out.shape))
+
+
+if __name__ == "__main__":
+    main()
